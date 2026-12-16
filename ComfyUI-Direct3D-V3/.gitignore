@@ -1,0 +1,10 @@
+.runtime/
+.venv/
+venv/
+/models/
+__pycache__/
+*.pyc
+build/
+*.obj
+*.lib
+*.exp
