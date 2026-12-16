@@ -569,9 +569,10 @@ def _run(config):
                         threshold=float(stage_config["mc_threshold"]), log=emit,
                     )
                 else:
+                    fill_holes = str(config.get("fill_holes", os.environ.get("DIRECT3D_V3_FILL_HOLES", "0"))).lower() in ("1", "true", "yes")
                     vertices, faces = sparse_mc_infer(
                         sdf.float(), coords[:, 1:], stage, patch_size,
-                        mc_threshold=float(stage_config["mc_threshold"]), fill_holes=False,
+                        mc_threshold=float(stage_config["mc_threshold"]), fill_holes=fill_holes,
                     )
                 del sdf, coords
                 trim()

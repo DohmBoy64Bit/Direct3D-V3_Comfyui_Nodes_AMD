@@ -1,5 +1,38 @@
-import fillhole_cpp
+try:  # Optional CUDA extension; absent on ROCm (pure-PyTorch loop fan fallback below).
+    import fillhole_cpp
+except Exception:
+    fillhole_cpp = None
 import torch
+
+
+def _fill_holes_loops(boundary_edges, dtype, device):
+    """Fan-triangulate closed boundary loops (boundary_edges are already reversed to hole winding)."""
+    edges = boundary_edges.detach().to("cpu", torch.int64).tolist()
+    nxt = {}
+    for a, b in edges:
+        nxt.setdefault(a, []).append(b)
+    used = set()
+    triangles = []
+    for a, b in edges:
+        if (a, b) in used:
+            continue
+        loop = [a]
+        cur = b
+        used.add((a, b))
+        while cur != loop[0]:
+            loop.append(cur)
+            options = [x for x in nxt.get(cur, ()) if (cur, x) not in used]
+            if not options:
+                break
+            used.add((cur, options[0]))
+            cur = options[0]
+        if cur == loop[0] and len(loop) >= 3:
+            root = loop[0]
+            for i in range(1, len(loop) - 1):
+                triangles.append((root, loop[i], loop[i + 1]))
+    if not triangles:
+        return torch.empty((0, 3), dtype=dtype, device=device)
+    return torch.tensor(triangles, dtype=dtype, device=device)
 
 
 def _group_edges(faces, num_vertices):
@@ -35,7 +68,11 @@ def fill_holes_torch(vertices, faces):
     if not len(boundary_edges):
         return faces
     unique_edges = torch.stack((unique // num_vertices, unique % num_vertices), dim=1)
-    filled = fillhole_cpp.fill_hole_cuda1(
-        vertices.cpu(), faces.int().cpu(), boundary_edges.int().cpu(), unique_edges.int().cpu().contiguous()
-    )
-    return torch.cat((faces, filled.to(device=faces.device, dtype=faces.dtype))) if filled.numel() else faces
+    if fillhole_cpp is not None:
+        filled = fillhole_cpp.fill_hole_cuda1(
+            vertices.cpu(), faces.int().cpu(), boundary_edges.int().cpu(), unique_edges.int().cpu().contiguous()
+        )
+        filled = filled.to(device=faces.device, dtype=faces.dtype)
+    else:
+        filled = _fill_holes_loops(boundary_edges, faces.dtype, faces.device)
+    return torch.cat((faces, filled)) if filled.numel() else faces

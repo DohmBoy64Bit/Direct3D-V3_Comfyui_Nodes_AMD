@@ -37,6 +37,10 @@ changes are listed first; the original upstream documentation follows below.
   flash/memory-efficient SDPA kernels for the DINOv3 encoder (1536 encoding: 8.58 s, 2.07 GiB peak, instead of the
   math fallback's 59.11 s and 16.3 GiB peak (16,677 MiB allocated)). `DecoderFinalLayer` runs norm + linear in 2,048-patch chunks above
   16,384 patches because a single 28M-row rocBLAS GEMM at 1536 failed with `HIPBLAS_STATUS_INTERNAL_ERROR`.
+- **Hole-filling fallback** (`vendor/Direct3D-V3/direct3d/utils/fill_holes.py`, `worker.py`): `fillhole_cpp` is a
+  CUDA extension that is not included in the distributed zip. When it is missing, closed boundary loops are
+  triangulated in Python (`_fill_holes_loops`, fan per loop). The worker keeps the upstream default
+  `fill_holes=False`, and now accepts `"fill_holes": true` in its job config or `DIRECT3D_V3_FILL_HOLES=1`.
 - **AMD model downloader** ([`setup_amd.py`](./ComfyUI-Direct3D-V3/setup_amd.py)): downloads the INT8 stage
   checkpoints from `MostAadTech/Direct3D-V3-INT8` and the DINOv3 ViT-H+ image encoder from the ungated mirror
   `bschooled/dinov3-vith16plus-pretrain-lvd1689m` into `ComfyUI-Direct3D-V3/models/Direct3D-V3/`, without changing
@@ -230,17 +234,79 @@ Direct3D output frame); 1024/1536 refinements move the surface by ~0.002 model u
 A rendered front preview of the 1536 8-step output (`preview_1536_s8.png`) shows the coat, cross-body strap, satchel,
 belt and boots, and the coarse-aligned comparison confirms the refined surface follows the coarse input.
 
+
+### Whale multiview character sheet: new mesh set and remaining feature tests
+
+The supplied sheet (`0q37fw1.webp`, 1280×960) has three distinct drawings: front (x 20–439), side/left (x 495–841;
+the character faces the viewer's left, i.e. shows the model's left side → Direct3D `left`, azimuth 90) and back
+(x 870–1264). Crops are in `whale_views/{front,left,back}.png`; foreground RGBA masks came from ComfyUI's core
+BiRefNet `RemoveBackground`. Because the sheet has no top/bottom drawings, the top (+Y) and bottom (−Y) views used
+for the top/bottom slots were orthographic RGBA renders of the VecShape coarse mesh (`whale_views/top_rgba.png`,
+`bottom_rgba.png`) — distinct directional images, not original art.
+
+Coarse mesh: the VecShape ComfyUI node on the front view (50 steps, 4096 latents, 512 resolution, SageAttention)
+produced 897,810 vertices / 1,795,888 faces (watertight), simplified with pyfqmr to **12,000 triangles / 5,936
+vertices** (`whale_coarse.glb`). Patch counts with the ROCm voxelizer: **12,676** (512), **56,769** (1024),
+**135,304** (1536). All Direct3D runs used guidance 4.0, cfg, seed 0, fp16 unless noted, `accel_mode=lossless`
+(effective `off`), `attention_backend=efficient` (SageAttention active), `offline=true`; steps below. Outputs are in
+`whale_run/out/`, logs in `whale_run/`.
+
+| Mesh | Setup | Sampling time / peak | Vertices / triangles | Volume | Area | Watertight / winding |
+| --- | --- | --- | ---: | ---: | ---: | --- |
+| `single_512_s4_fill0` | single view, 512, fp16, 4 steps, `fill_holes=false` | 12.70 s / 2.85 GiB | 821,960 / 1,642,870 | 0.063427 | 2.098712 | False / True |
+| `single_512_s4_fill1` | same, `fill_holes=true` | 12.60 s / 2.85 GiB | 821,960 / 1,643,036 | 0.063429 | 2.098993 | **True** / True |
+| `mv512_facing` | front+left+back, `facing`, 4 steps | 36.33 s / 2.83 GiB | 817,019 / 1,632,969 | 0.063383 | 2.084989 | False / True |
+| `mv512_visible` | front+left+back, `visible`, 4 steps | 36.37 s / 2.83 GiB | 819,111 / 1,637,248 | 0.063429 | 2.090493 | False / True |
+| `mv512_blend` | front+left+back, `blend`, 4 steps | 35.55 s / 2.83 GiB | 813,890 / 1,627,051 | 0.063429 | 2.077019 | False / True |
+| `mv512_average` | front+left+back, `average`, 4 steps | 36.31 s / 2.83 GiB | 811,131 / 1,621,467 | 0.063489 | 2.069770 | False / True |
+| `mv512_topbottom` | front+left+back+top+bottom, `facing`, 2 steps | 26.01 s / 2.83 GiB | 779,437 / 1,558,843 | 0.063306 | 2.020975 | False / True |
+| `single_1024_bf16_s4` | 1024, **bf16**, 4 steps | 65.71 s / 5.75 GiB | 3,375,458 / 6,750,180 | 0.061466 | 2.159208 | True / True |
+| `single_1536_bf16_s4` | 1536, **bf16**, 4 steps | 375.64 s / 10.41 GiB | 7,790,420 / 15,572,738 | 0.061310 | 2.212451 | False / True |
+| `single_1536_dual_s4` | 1536, fp16, **dual contouring**, 4 steps | 205.78 s / 7.85 GiB (DC 4.24 s / 4.59 GiB) | 7,748,656 / 15,539,926 | 0.061322 | 2.184371 | False / True |
+
+Other phases: voxelization 0.8–0.9 s; encode_image 7.8–8.7 s (at 1536: bf16 8.72 s / 2.07 GiB, fp16 8.38 s /
+2.07 GiB); final extraction 0.26–0.53 s for marching cubes at 512/1024, 1.59 s (MC) / 4.24 s (DC) at 1536.
+The bf16 1536 run peaked at 10.41 GiB allocated and completed without spill.
+
+**What this covers:** multiview **blend / average / visible / facing** with three genuinely distinct art views;
+**top and bottom** view slots with distinct rendered views; **bf16 at 1024 and 1536**; **dual contouring at 1536**;
+and **fill_holes** (pure-PyTorch fallback) on the 512 whale mesh (watertight False → True, +166 triangles,
+identical vertices). Note the top/bottom images are derived from the coarse VecShape mesh, not independent art.
+
+Surface comparisons (100,000 surface samples each way; mean/median/p95/max in model units):
+
+| Pair | Mean | Median | p95 | Max | Volume diff | Area diff | Extent diff (x, y, z) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | --- |
+| 512 fill0 vs fill1 | 0.00225 | 0.00211 | 0.00437 | 0.01193 | 0.003 % | 0.013 % | 0 % |
+| 512 single vs mv facing | 0.00230 | 0.00217 | 0.00445 | 0.01206 | 0.070 % | 0.654 % | [-0.047, 0.021, 0.023] % |
+| mv facing vs visible | 0.00227 | 0.00214 | 0.00439 | 0.01192 | 0.072 % | 0.264 % | [0.047, -0.012, 0.028] % |
+| mv facing vs blend | 0.00233 | 0.00218 | 0.00450 | 0.01969 | 0.073 % | 0.382 % | [-0.031, 0.003, 0.003] % |
+| mv facing vs average | 0.00234 | 0.00220 | 0.00448 | 0.01633 | 0.168 % | 0.730 % | [-0.079, 0.013, 0.018] % |
+| mv facing vs topbottom | 0.00237 | 0.00223 | 0.00449 | 0.01494 | 0.120 % | 3.070 % | [-0.017, -0.052, 0.094] % |
+| 512 fill1 vs 1024 bf16 | 0.00325 | 0.00292 | 0.00658 | 0.02097 | 3.094 % | 2.869 % | [-0.316, -0.200, -0.174] % |
+| 1024 bf16 vs 1536 bf16 | 0.00246 | 0.00232 | 0.00462 | 0.01164 | 0.254 % | 2.466 % | [-0.093, 0.057, -0.116] % |
+| 1536 bf16 vs 1536 dual | 0.00228 | 0.00215 | 0.00445 | 0.01026 | 0.018 % | 1.269 % | [-0.006, -0.006, -0.022] % |
+| 512 fill1 vs 1536 bf16 | 0.00332 | 0.00299 | 0.00671 | 0.02065 | 3.340 % | 5.405 % | [-0.409, -0.143, -0.289] % |
+
+Chamfer noise floor: with 100,000 samples over area ≈ 2.0–2.2, the mean nearest-sample spacing is
+`0.5·sqrt(A/N)` ≈ **0.0023** model units. Values around 0.0023 (including fill0 vs fill1, which differ only by the
+166 hole-filling triangles) mean the surfaces are indistinguishable at this sampling level; larger means such as
+0.0032–0.0033 reflect stage-resolution differences (512 vs 1024/1536). A contact-sheet render of the set
+(`whale_preview_sheet.png`) was inspected: all meshes show the chibi character with fin ears, long hair, frilled
+dress, shoes and whale tail; 1024/1536 resolve more hair and frill detail than 512.
+
 ## ROCm notes and limitations
 
 - **Acceleration modes:** `lossless` / `fast` / `fastest` use NVIDIA-tuned Triton kernels and SM120/CUDA checks;
   they are disabled on ROCm and the worker logs `effective: off`. Use `off` on ROCm; SageAttention still accelerates
   the attention calls when installed.
-- **CUDA extensions not used:** `cudavoxelize.*.pyd`, `_d3patch_sm120.*.pyd` and `fillhole_cpp` are CUDA-only. The
-  worker passes `fill_holes=False` to `sparse_mc_infer`, so `fillhole_cpp` is not imported; voxelization falls back
-  to the PyTorch implementation on ROCm. The fallback marks patches with a one-voxel-dilated SAT test; parity with
-  the CUDA kernel's exact patch list was not verified.
-- **Stage coverage:** all three stages (512, 1024, 1536) were downloaded and executed. The largest tested mesh was
-  54,661 patches at 1536 (`max_tokens` 100000 and 150000); memory/time for a full 150k-patch mesh are unmeasured.
+- **CUDA extensions not used:** `cudavoxelize.*.pyd`, `_d3patch_sm120.*.pyd` and `fillhole_cpp` are CUDA-only.
+  Voxelization falls back to the PyTorch SAT implementation on ROCm; parity with the CUDA kernel's exact patch list
+  was not verified. `fill_holes` is off by default; with `"fill_holes": true` / `DIRECT3D_V3_FILL_HOLES=1` the
+  pure-Python loop fan fallback fills closed boundary loops (watertight on the 512 whale test; it is a simple fan,
+  not the missing CUDA `fillhole_cpp`, and was not tested on dual-contouring output).
+- **Stage coverage:** all three stages (512, 1024, 1536) were downloaded and executed, up to **135,304 patches** at
+  1536 (bf16 and dual-contouring whale runs, 4 steps). Memory/time for a full 150k-patch mesh were not measured.
 - **SDPA at 1536:** without `TORCH_ROCM_AOTRITON_ENABLE_EXPERIMENTAL=1`, DINOv3 at image size 1536 falls back to
   the math SDPA kernel and peaked at ~16.3 GiB allocated (16,677 MiB; host spilling on the 16 GB card) in 59 s, and the stage
   later failed in the decoder's final linear. The worker now sets that variable before importing torch; with it the
@@ -251,14 +317,16 @@ belt and boots, and the coarse-aligned comparison confirms the refined surface f
   unequal query/key lengths, no mask. With AOTriton SDPA enabled, SageAttention and SDPA fallback were nearly tied
   on the 512 preview (12.70 s vs 12.24 s sampling); the SDPA fallback was not timed at 1024/1536. `triton-windows`
   prints a benign `TRITON_DEFAULT_FP_FUSION` warning.
-- **Tested feature paths on ROCm:** bf16 (works, 512/2 steps; slower encode than fp16), `sharp_edges` dual contouring
-  (512), `apg` and `fdg` guidance, `cfg_skip_last_steps`, multiview facing mode with 2 views and shared-unconditional
-  fast mode, `shrink_to_fit`, forced block streaming (`DIRECT3D_V3_STREAM_BLOCKS=1`), and the 150k `max_tokens` cap
-  on a 54,661-patch 1536 run.
-- **Not tested on ROCm:** `setup.cmd` (CUDA-only), CUDA GPU behaviour, meshes above ~55k patches, automatic
-  80k-patch block-streaming trigger (forced at 512/1 step instead), multiview top/bottom views or blend/average modes
-  with real distinct view images (mirrored test copies and synthetic views were used), bf16 at 1024/1536, dual
-  contouring at 1536, `fill_holes` (not exposed by the worker), and a fresh end-to-end run of `setup_amd.py`.
+- **Tested feature paths on ROCm:** bf16 at 512/1024/1536 (works; encode slower than fp16, 1536 run peaked at
+  10.41 GiB), `sharp_edges` dual contouring at 512 and 1536, `apg` and `fdg` guidance, `cfg_skip_last_steps`,
+  multiview `facing` / `visible` / `blend` / `average` with distinct front+left+back views and top+bottom view slots
+  (top/bottom rendered from the coarse mesh), shared-unconditional fast mode, `shrink_to_fit`, forced block
+  streaming (`DIRECT3D_V3_STREAM_BLOCKS=1`), `max_tokens=150000` on a 54,661-patch 1536 run, and `fill_holes` at 512
+  (pure-Python fallback).
+- **Not tested on ROCm:** `setup.cmd` (CUDA-only), CUDA GPU behaviour, a real 150k-patch mesh (tested up to 135,304
+  patches), automatic 80k-patch block-streaming trigger (forced at 512/1 step instead), top/bottom conditioning
+  from genuine top/bottom artwork (coarse-mesh renders were used), `fill_holes` at 1536 or with dual contouring, and
+  a fresh end-to-end run of `setup_amd.py`.
 - **Model mirror/licence:** DINOv3 weights come from `bschooled/dinov3-vith16plus-pretrain-lvd1689m` as requested;
   that repository is an ungated community mirror of Meta's gated model. The DINOv3 License governs the weights.
 
