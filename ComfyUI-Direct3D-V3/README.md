@@ -19,17 +19,18 @@ changes are listed first; the original upstream documentation follows below.
   the interpreter.
 - **Pure-PyTorch patch voxelizer** (`vendor/Direct3D-V3/direct3d/utils/voxelization.py`): on ROCm the CUDA
   extensions (`_d3patch_sm120.occupied` for `sparse`, `cudavoxelize.voxelize` for `dense`) are not usable. Both
-  backends now route to a vectorized PyTorch SAT triangle-vs-patch kernel that marks the same one-voxel-dilated patch
-  set. It is conservative; exact patch-count parity with the CUDA kernel was not measured.
+  backends now route to a vectorized PyTorch SAT triangle-vs-patch kernel that aims to mark the same one-voxel-dilated
+  patch set. It is conservative; exact patch-count parity with the CUDA kernel was not measured.
 - **Optional SageAttention ROCm attention** (`flash_sdpa_compat.py`): when `sageattention-rocm` is installed and
   `torch.version.hip` is set, the three helpers used by Direct3D (`flash_attn_varlen_qkvpacked_func`,
-  `flash_attn_qkvpacked_func`, `flash_attn_varlen_kvpacked_func`) call `sageattn(..., tensor_layout="NHD")` for
-  head_dim 96 fp16/bf16; otherwise they use the existing PyTorch SDPA path. Set `DIRECT3D_V3_ATTENTION=sdpa` to force
-  SDPA. If SageAttention is missing or raises, it falls back to SDPA with a log line.
+  `flash_attn_qkvpacked_func`, `flash_attn_varlen_kvpacked_func`) call `sageattn(..., tensor_layout="NHD")` for the
+  tested head_dim 96, fp16/bf16 inputs (the code accepts fp16/bf16 with head_dim ≤ 256); otherwise they use PyTorch
+  SDPA. Set `DIRECT3D_V3_ATTENTION=sdpa` to force SDPA. If SageAttention is missing or raises, the helper falls back to
+  SDPA with a log line.
 - **NVIDIA-tuned acceleration disabled on ROCm** (`accel/__init__.py`): the bundled Triton/INT8 kernels and
   CUDA capability checks target SM80+/RTX; on ROCm `accel_mode` (`speed`) resolves to `off` with a log message. The
-  optional SageAttention path in `flash_sdpa_compat.py` is still used for attention when installed; see the 512
-  comparison below for its measured speed versus the AOTriton SDPA fallback.
+  optional SageAttention path in `flash_sdpa_compat.py` remains available when installed; on the 512 test it was
+  nearly tied with the AOTriton SDPA fallback (12.70 s vs 12.24 s sampling; see below).
 - **DINOv3 encoder compatibility** (`vendor/Direct3D-V3/direct3d/models/image_encoder.py`): uses `rope_embeddings`
   on transformers 4.x and `rotary_emb` on transformers 5.x (tested with transformers 5.27.1).
 - **ROCm SDPA and large-output fixes** (`worker.py`, `vendor/Direct3D-V3/direct3d/models/decoder.py`): the worker
@@ -62,9 +63,10 @@ changes are listed first; the original upstream documentation follows below.
 | Image encoder | `bschooled/dinov3-vith16plus-pretrain-lvd1689m` (`model.safetensors`, 3.36 GB) |
 
 All three stages (512, 1024, 1536) were downloaded and executed in this fork, along with the feature paths listed
-below. Still untested: the CUDA/NVIDIA path, meshes above ~55k patches, and the items listed under ROCm limitations.
-The DINOv3 encoder mirror is an unofficial copy of Meta's gated `facebook/dinov3-vith16plus-pretrain-lvd1689m`; the
-DINOv3 License applies — review it before use.
+below and meshes up to 135,304 patches. Still untested: the CUDA/NVIDIA path and the items listed under ROCm
+limitations. The DINOv3 encoder mirror is an unofficial copy of Meta's gated
+`facebook/dinov3-vith16plus-pretrain-lvd1689m`; the DINOv3 License applies — review it before use. The fork and
+upstream node code are MIT (see [LICENSE](./LICENSE)); the model weights have their own licences.
 
 ## Install on AMD ROCm (Windows)
 
@@ -86,15 +88,19 @@ AMD ROCm 10.2 wheels, ComfyUI requirements installed with torch pinned). No `.ru
    Copy-Item -Recurse Direct3D-V3_Comfyui_Nodes_AMD\ComfyUI-Direct3D-V3 ComfyUI\custom_nodes\ComfyUI-Direct3D-V3
    ```
 
-   Do **not** run `setup.cmd` / `setup_windows.py` on AMD: they create a CUDA `.runtime` venv and download CUDA
-   PyTorch. The patched node looks for `.runtime` first; if it is absent it uses ComfyUI's Python. To point it at a
-   specific interpreter, set `DIRECT3D_V3_PYTHON` to its `python.exe`.
+   Run the `Copy-Item` command from the folder that contains both the cloned repository and ComfyUI's `ComfyUI`
+   folder (or adjust the destination path). Do **not** run `setup.cmd` / `setup_windows.py` on AMD: they create a
+   CUDA `.runtime` venv and download CUDA PyTorch. For the worker interpreter, the patched node checks
+   `DIRECT3D_V3_PYTHON`, then `.runtime`, then ComfyUI's own Python; with no `.runtime` folder it uses the ROCm venv.
 
 3. **Python dependencies.** The node needs `numpy<3`, `Pillow>=10`, `trimesh>=4`, `transformers`, `safetensors`,
-   `scikit-image`, `pyfqmr` (used by the mesh simplifier), `timm`, `kornia`, `einops`, `psutil` and
-   `huggingface_hub`. In the tested ComfyUI ROCm venv these were already installed by the VecShape setup. If a
-   package is missing, install it into the same venv with `torch`/`torchvision` pinned (do not let pip replace the
-   ROCm wheels); `requirements-windows.txt` lists the upstream set.
+   `scikit-image`, `timm`, `kornia`, `einops`, `psutil` and `huggingface_hub` (tested with transformers 5.27.1 and
+   huggingface_hub 2.7.0). In the tested ComfyUI ROCm venv these were already installed by the VecShape setup. If a
+   package is missing, install it into the same venv with `torch`/`torchvision` pinned so pip does not replace the
+   ROCm wheels. Do **not** install `requirements-windows.txt` blindly: upstream pins `transformers==4.57.6` and
+   `huggingface-hub==0.36.2`, which would downgrade the tested environment (the fork's encoder patch supports both
+   transformers 4.x and 5.x). `pyfqmr` is optional, used only by direct pipeline calls that ask for mesh
+   simplification; the node worker passes `target_faces=None`.
 
 4. **Optional — SageAttention ROCm.** Without it the node uses PyTorch SDPA and works. For the attention speed-up
    tested below:
@@ -115,19 +121,19 @@ AMD ROCm 10.2 wheels, ComfyUI requirements installed with torch pinned). No `.ru
    ```powershell
    python setup_amd.py --stages 512     # quick preview: 512 stage only (tested)
    python setup_amd.py                  # default: 1536 stage only (tested)
-   python setup_amd.py --stages all     # 512 + 1024 + 1536 stages (1024 not tested here)
+   python setup_amd.py --stages all     # 512 + 1024 + 1536 stages (all tested)
    ```
 
    The helper downloads from `MostAadTech/Direct3D-V3-INT8` (INT8 stage checkpoints, 1.40 GB each) and
    `bschooled/dinov3-vith16plus-pretrain-lvd1689m` (DINOv3 ViT-H+ encoder, 3.36 GB) into the expected layout:
    `config.json`, `model_index.json`, `shape_transformers_<stage>/{config.json,model.safetensors}` and
-   `image_encoder/{config.json,model.safetensors,preprocessor_config.json}`. In the validation run the same files (stages 512 and 1536 plus the encoder)
+   `image_encoder/{config.json,model.safetensors,preprocessor_config.json}`. In the validation run the same files (stages 512, 1024 and 1536 plus the encoder)
    were fetched directly from those repositories' URLs; the helper itself was syntax-checked and `--help` checked.
 
 6. **Restart ComfyUI** and search for **Direct3D-V3 Refine**. Feed a coarse mesh (`MESH`), the same image, and either
-   an RGBA image with alpha or a foreground `mask` (white = object); with a mask the worker skips its own BiRefNet
-   download. Set `resolution` to a stage you downloaded. On ROCm set speed / `accel_mode` to `off` if your workflow
-   exposes the legacy node's option (all modes resolve to `off` automatically with a log line).
+   an RGBA image with alpha (alpha not all 255) or a foreground `mask` (white = object), which the node converts to an
+   RGBA alpha so the worker skips its own BiRefNet download. Set `resolution` to a stage you downloaded. No speed
+   setting is needed on ROCm: `accel_mode`/`speed` modes resolve to `off` automatically with a log line.
 
 ## Measured on RX 7800 XT (this fork)
 
@@ -142,14 +148,15 @@ reference image, `resolution=512`, `steps=8`, `guidance=4.0`, `seed=0`, `max_tok
 | Sparse patch voxelization (pure PyTorch fallback) | 0.73 s | 65 MiB | 5,378 patches from 8,000 triangles |
 | Load / encode image (DINOv3 ViT-H+ streamed to GPU) | 1.34 s + 7.28 s | 1.60 / 1.79 GiB | 20 heads, 32 layers, image size 512 |
 | Load INT8 stage 512 to GPU | 0.89 s | 2.59 GiB | w8g32 dequantized to FP16 on load |
-| Sampling, 8 steps with CFG, SageAttention | 12.22 s | 2.62 GiB | 1.26 s/step including first-call warm-up |
+| Sampling, 8 steps with CFG, SageAttention | 12.22 s | 2.62 GiB | ~1.53 s/step average; includes first-call warm-up |
 | Sparse marching cubes | 0.22 s | 197 MiB | 353,394 vertices, 706,697 triangles |
 | ComfyUI prompt total (BiRefNet mask + worker) | 32.87 s | — | legacy `Direct3DRefineFileClean` node, output GLB 12.7 MB |
 
-- **SDPA fallback comparison** (same input/flags, `DIRECT3D_V3_ATTENTION=sdpa`): after the worker enabled AOTriton
-  SDPA, matched runs gave sampling **12.24 s** with SDPA vs **12.70 s** with SageAttention on this 512 preview mesh
-  (essentially tied; a run before AOTriton was enabled measured 19.95 s for SDPA). Outputs: 353,366 vertices /
-  706,620 triangles (SDPA) vs 353,453 / 706,807 (SageAttention).
+- **SDPA fallback comparison** (same input/flags, `DIRECT3D_V3_ATTENTION=sdpa`): the table above is the initial run
+  before the worker enabled AOTriton; after AOTriton was enabled, matched runs gave sampling **12.24 s** with SDPA vs
+  **12.70 s** with SageAttention on this 512 preview mesh (essentially tied; the pre-AOTriton SDPA run measured
+  19.95 s). Outputs: 353,366 vertices / 706,620 triangles (SDPA) vs 353,453 / 706,807 (SageAttention) — the small
+  change from the table above is from the DINOv3 encoder using the AOTriton kernel.
 - **Modern node check:** `Direct3DV3Refine.refine` was called directly with a 4-step run: 24.9 s total, returned a
   `MESH` with 344,110 vertices / 688,143 triangles and wrote a GLB. The end-to-end ComfyUI graph test used the legacy
   `Direct3DRefineFileClean` node, which shares the same `_launch`/worker path.
@@ -187,7 +194,7 @@ A 1-step 1536 run with `max_tokens=150000` (the default cap) also completed (enc
 marching cubes 0.45 s): 54,661 accepted patches, 3,010,120 vertices / 6,020,240 triangles. All three stages work on ROCm; the 1536 run used 54,661 patches, below the 150k
 patch default cap. These numbers are not a like-for-like comparison with the upstream RTX 5050 benchmark.
 
-### Feature tests on ROCm (512 stage, preview mesh, 2–4 steps)
+### Feature tests on ROCm (512 preview mesh unless noted, 2–4 steps)
 
 All runs below exited 0 with the rough RGBA test image; each was checked with the same mesh inspection as above.
 
@@ -206,9 +213,10 @@ All runs below exited 0 with the rough RGBA test image; each was checked with th
 
 ### Mesh inspection (same checks as the VecShape fork)
 
-Loaded with trimesh (`process=False`). All Direct3D outputs are `watertight=False` by design because the worker calls
-`sparse_mc_infer(..., fill_holes=False)`; `is_winding_consistent=True` for all inspected outputs. Volume is the signed
-surface volume of the open mesh (informational).
+Loaded with trimesh (`process=False`). The humanoid outputs in this table are `watertight=False` because the worker
+calls `sparse_mc_infer(..., fill_holes=False)` by default; `is_winding_consistent=True` for all inspected outputs.
+Other outputs can be watertight when their boundary happens to close (for example the 1024 bf16 whale mesh) or when
+`fill_holes` is enabled. Volume is the signed surface volume (informational on open meshes).
 
 | Mesh | Vertices | Faces | Watertight | Winding | Volume | Area | Centroid | Bounds min → max | Extents |
 | --- | ---: | ---: | --- | --- | ---: | ---: | --- | --- | --- |
@@ -228,28 +236,30 @@ Surface comparisons use 100,000 surface samples per mesh in each direction (cham
 | 512 Sage vs 1536 Sage | 0.00254 | 0.00235 | 0.00484 | 0.01229 | 4.385 % | 0.049 % | [0.158, -0.066, 0.156] % |
 | Coarse (scaled ×0.47468, bbox-centred) vs 512 Sage | 0.00288 | 0.00265 | 0.00553 | 0.01419 | 6.003 % | 3.739 % | [-0.647, -0.042, 0.689] % |
 
-Sage vs SDPA at 512 is nearly identical (chamfer mean 0.00152 on a 0.95-unit-tall mesh, 0.008 % volume difference).
+Sage vs SDPA at 512 is nearly identical (chamfer mean 0.00152 on a 0.95-unit-tall mesh, 0.008 % volume difference;
+the 100k-sample chamfer noise floor for area 0.94 is ~0.0015).
 Stage outputs share the same coordinate frame and scale (the test coarse mesh is uniformly scaled by ~0.475 in the
 Direct3D output frame); 1024/1536 refinements move the surface by ~0.002 model units on average relative to 512.
-A rendered front preview of the 1536 8-step output (`preview_1536_s8.png`) shows the coat, cross-body strap, satchel,
-belt and boots, and the coarse-aligned comparison confirms the refined surface follows the coarse input.
+A locally rendered front preview of the 1536 8-step output (`preview_1536_s8.png`, not committed) shows the coat,
+cross-body strap, satchel, belt and boots, and the coarse-aligned comparison confirms the refined surface follows
+the coarse input.
 
 
 ### Whale multiview character sheet: new mesh set and remaining feature tests
 
-The supplied sheet (`0q37fw1.webp`, 1280×960) has three distinct drawings: front (x 20–439), side/left (x 495–841;
-the character faces the viewer's left, i.e. shows the model's left side → Direct3D `left`, azimuth 90) and back
-(x 870–1264). Crops are in `whale_views/{front,left,back}.png`; foreground RGBA masks came from ComfyUI's core
-BiRefNet `RemoveBackground`. Because the sheet has no top/bottom drawings, the top (+Y) and bottom (−Y) views used
-for the top/bottom slots were orthographic RGBA renders of the VecShape coarse mesh (`whale_views/top_rgba.png`,
-`bottom_rgba.png`) — distinct directional images, not original art.
+A supplied 1280×960 character sheet (not included in this repository) has three distinct drawings: front (x 20–439),
+side/left (x 495–841; the character faces the viewer's left, i.e. shows the model's left side → Direct3D `left`,
+azimuth 90) and back (x 870–1264). Locally, crops were made in `whale_views/{front,left,back}.png` and foreground
+RGBA masks came from ComfyUI's core BiRefNet `RemoveBackground`. Because the sheet has no top/bottom drawings, the
+top (+Y) and bottom (−Y) views used for the top/bottom slots were orthographic RGBA renders of the VecShape coarse
+mesh (`whale_views/top_rgba.png`, `bottom_rgba.png`) — distinct directional images, not original art.
 
 Coarse mesh: the VecShape ComfyUI node on the front view (50 steps, 4096 latents, 512 resolution, SageAttention)
 produced 897,810 vertices / 1,795,888 faces (watertight), simplified with pyfqmr to **12,000 triangles / 5,936
 vertices** (`whale_coarse.glb`). Patch counts with the ROCm voxelizer: **12,676** (512), **56,769** (1024),
 **135,304** (1536). All Direct3D runs used guidance 4.0, cfg, seed 0, fp16 unless noted, `accel_mode=lossless`
 (effective `off`), `attention_backend=efficient` (SageAttention active), `offline=true`; steps below. Outputs are in
-`whale_run/out/`, logs in `whale_run/`.
+a local `whale_run/out/` folder, with logs in local `whale_run/` (test artifacts, not committed to this repository).
 
 | Mesh | Setup | Sampling time / peak | Vertices / triangles | Volume | Area | Watertight / winding |
 | --- | --- | --- | ---: | ---: | ---: | --- |
@@ -266,12 +276,14 @@ vertices** (`whale_coarse.glb`). Patch counts with the ROCm voxelizer: **12,676*
 
 Other phases: voxelization 0.8–0.9 s; encode_image 7.8–8.7 s (at 1536: bf16 8.72 s / 2.07 GiB, fp16 8.38 s /
 2.07 GiB); final extraction 0.26–0.53 s for marching cubes at 512/1024, 1.59 s (MC) / 4.24 s (DC) at 1536.
-The bf16 1536 run peaked at 10.41 GiB allocated and completed without spill.
+The bf16 1536 run peaked at 10.41 GiB allocated, below the device's reported 15.98 GiB VRAM.
 
 **What this covers:** multiview **blend / average / visible / facing** with three genuinely distinct art views;
 **top and bottom** view slots with distinct rendered views; **bf16 at 1024 and 1536**; **dual contouring at 1536**;
 and **fill_holes** (pure-PyTorch fallback) on the 512 whale mesh (watertight False → True, +166 triangles,
-identical vertices). Note the top/bottom images are derived from the coarse VecShape mesh, not independent art.
+identical vertices). `fill_holes` is not exposed in the node UI; enable it in a worker job config with
+`"fill_holes": true` or with the environment variable `DIRECT3D_V3_FILL_HOLES=1`. Note the top/bottom images are
+derived from the coarse VecShape mesh, not independent art.
 
 Surface comparisons (100,000 surface samples each way; mean/median/p95/max in model units):
 
@@ -291,15 +303,15 @@ Surface comparisons (100,000 surface samples each way; mean/median/p95/max in mo
 Chamfer noise floor: with 100,000 samples over area ≈ 2.0–2.2, the mean nearest-sample spacing is
 `0.5·sqrt(A/N)` ≈ **0.0023** model units. Values around 0.0023 (including fill0 vs fill1, which differ only by the
 166 hole-filling triangles) mean the surfaces are indistinguishable at this sampling level; larger means such as
-0.0032–0.0033 reflect stage-resolution differences (512 vs 1024/1536). A contact-sheet render of the set
-(`whale_preview_sheet.png`) was inspected: all meshes show the chibi character with fin ears, long hair, frilled
-dress, shoes and whale tail; 1024/1536 resolve more hair and frill detail than 512.
+0.0032–0.0033 reflect stage-resolution differences (512 vs 1024/1536). A locally rendered contact sheet (`whale_preview_sheet.png`, not committed) was inspected: all meshes show the chibi
+character with fin ears, long hair, frilled dress, shoes and whale tail; 1024/1536 visibly resolve more hair and frill
+detail than 512.
 
 ## ROCm notes and limitations
 
 - **Acceleration modes:** `lossless` / `fast` / `fastest` use NVIDIA-tuned Triton kernels and SM120/CUDA checks;
-  they are disabled on ROCm and the worker logs `effective: off`. Use `off` on ROCm; SageAttention still accelerates
-  the attention calls when installed.
+  they are disabled on ROCm and the worker logs `effective: off`. Use `off` on ROCm; the optional SageAttention path
+  remains available for attention when installed (on the 512 preview it was nearly tied with AOTriton SDPA).
 - **CUDA extensions not used:** `cudavoxelize.*.pyd`, `_d3patch_sm120.*.pyd` and `fillhole_cpp` are CUDA-only.
   Voxelization falls back to the PyTorch SAT implementation on ROCm; parity with the CUDA kernel's exact patch list
   was not verified. `fill_holes` is off by default; with `"fill_holes": true` / `DIRECT3D_V3_FILL_HOLES=1` the
@@ -321,14 +333,20 @@ dress, shoes and whale tail; 1024/1536 resolve more hair and frill detail than 5
   10.41 GiB), `sharp_edges` dual contouring at 512 and 1536, `apg` and `fdg` guidance, `cfg_skip_last_steps`,
   multiview `facing` / `visible` / `blend` / `average` with distinct front+left+back views and top+bottom view slots
   (top/bottom rendered from the coarse mesh), shared-unconditional fast mode, `shrink_to_fit`, forced block
-  streaming (`DIRECT3D_V3_STREAM_BLOCKS=1`), `max_tokens=150000` on a 54,661-patch 1536 run, and `fill_holes` at 512
-  (pure-Python fallback).
+  streaming (`DIRECT3D_V3_STREAM_BLOCKS=1`), `max_tokens=150000` on 1536 runs up to 135,304 patches, and
+  `fill_holes` at 512 (pure-Python fallback).
 - **Not tested on ROCm:** `setup.cmd` (CUDA-only), CUDA GPU behaviour, a real 150k-patch mesh (tested up to 135,304
   patches), automatic 80k-patch block-streaming trigger (forced at 512/1 step instead), top/bottom conditioning
   from genuine top/bottom artwork (coarse-mesh renders were used), `fill_holes` at 1536 or with dual contouring, and
   a fresh end-to-end run of `setup_amd.py`.
 - **Model mirror/licence:** DINOv3 weights come from `bschooled/dinov3-vith16plus-pretrain-lvd1689m` as requested;
   that repository is an ungated community mirror of Meta's gated model. The DINOv3 License governs the weights.
+
+## Licence
+
+Node code in this fork and upstream is MIT — see [LICENSE](./LICENSE) and
+[`ComfyUI-Direct3D-V3/vendor/Direct3D-V3/LICENSE`](./ComfyUI-Direct3D-V3/vendor/Direct3D-V3/LICENSE). The DINOv3
+image-encoder weights are governed by Meta's DINOv3 License; check that licence before using the model files.
 
 ---
 
